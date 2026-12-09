@@ -21,6 +21,8 @@
 #   bash nsky-install.sh <домен> <email> --cascade 5.6.7.8         # каскад через русский VPS
 #   bash nsky-install.sh <домен> <email> --cascade-remove          # выключить каскад
 #   bash nsky-install.sh <домен> <email> --sub-domain sub.example.com   # подписка на отдельном домене
+#   bash nsky-install.sh <домен> <email> --web-from 5.6.7.8       # веб только через релей
+#   bash nsky-install.sh <домен> <email> --no-hy2                 # без Hysteria2 (стелс)
 #   bash nsky-install.sh <домен> <email> --check    # только диагностика
 #
 # Пример:
@@ -40,6 +42,8 @@ PANEL_ALLOW_FROM_ARG=""
 CASCADE_ARG=""
 CASCADE_REMOVE="0"
 SUB_DOMAIN_ARG=""
+WEB_FROM_ARG=""
+NO_HY2_ARG="0"
 _args=("$@")
 for (( _i = 2; _i < ${#_args[@]}; _i++ )); do
   case "${_args[_i]}" in
@@ -50,6 +54,8 @@ for (( _i = 2; _i < ${#_args[@]}; _i++ )); do
     --cascade)    CASCADE_ARG="${_args[_i+1]}"; (( _i++ )) ;;
     --cascade-remove) CASCADE_REMOVE="1" ;;
     --sub-domain) SUB_DOMAIN_ARG="${_args[_i+1]}"; (( _i++ )) ;;
+    --web-from)   WEB_FROM_ARG="${_args[_i+1]}"; (( _i++ )) ;;
+    --no-hy2)     NO_HY2_ARG="1" ;;
   esac
 done
 
@@ -58,7 +64,7 @@ STATE="$DIR/install-state.env"
 LOG="$DIR/install.log"
 PROJECT="nsky"
 PROJECT_NODE="nsky-node"
-NSKY_VERSION="2026-11-06.7"
+NSKY_VERSION="2026-11-06.8"
 
 # Порты. 443/tcp — публичная подписка для клиентов. Панель управления
 # живёт на отдельном порту, доступном только с IP офиса:
@@ -135,6 +141,11 @@ SUB_SECRET="$(state_get SUB_SECRET)"
 # на этот сервер. По умолчанию совпадает с панельным.
 SUB_DOMAIN="${SUB_DOMAIN_ARG:-$(state_get SUB_DOMAIN)}"
 [[ -n "$SUB_DOMAIN" ]] || SUB_DOMAIN="$DOMAIN"
+# Веб (80/443tcp) можно открыть только для релея: подписка живёт за ним,
+# прямой доступ сканерам не нужен. Пусто = веб открыт всем (как раньше).
+WEB_FROM="${WEB_FROM_ARG:-$(state_get WEB_FROM)}"
+# Отключить Hysteria2: QUIC с настоящим SNI домена — самый заметный протокол.
+NO_HY2="${NO_HY2_ARG:-$(state_get NO_HY2)}"
 # Каскад: IP русского релея (--cascade). Пусто = каскада нет.
 CASCADE_IP="${CASCADE_ARG:-}"
 [[ -n "$CASCADE_IP" || "$CASCADE_REMOVE" == "1" ]] || CASCADE_IP="$(state_get CASCADE_IP)"
@@ -392,9 +403,21 @@ bold "4/10. Firewall"
 ufw --force reset >/dev/null 2>&1 || true
 ufw default deny incoming >/dev/null
 ufw default allow outgoing >/dev/null
-for p in "$SSH_PORT/tcp" "80/tcp" "443/tcp" "$REALITY_PORT/tcp" "$XHTTP_PORT/tcp" "$HY2_PORT/udp" "$NODE_PORT/tcp"; do
+HY2_UFW=("$HY2_PORT/udp")
+[[ "$NO_HY2" == "1" ]] && HY2_UFW=()
+for p in "$SSH_PORT/tcp" "80/tcp" "443/tcp" "$REALITY_PORT/tcp" "$XHTTP_PORT/tcp" "${HY2_UFW[@]}" "$NODE_PORT/tcp"; do
   ufw allow "$p" >/dev/null
 done
+# Веб только через релей: публичные 80/443tcp закрываем (в т.ч. v6),
+# разрешаем релею — ACME-продления и подписка идут через его DNAT
+# (MASQUERADE на релее подменяет источник, поэтому правило по IP работает).
+if [[ -n "$WEB_FROM" ]]; then
+  ufw delete allow 80/tcp >/dev/null 2>&1 || true
+  ufw delete allow 443/tcp >/dev/null 2>&1 || true
+  ufw allow from "$WEB_FROM" to any port 80 proto tcp >/dev/null
+  ufw allow from "$WEB_FROM" to any port 443 proto tcp >/dev/null
+  ok "Веб (80/443tcp) открыт только релею $WEB_FROM — сканеры их не видят"
+fi
 # Панель — отдельный порт, доступный только с IP офиса.
 # ВАЖНО: никакого общего "ufw deny <порт>". ufw применяет правила сверху
 # вниз, первое совпадение выигрывает — deny, добавленный раньше, закрыл бы
@@ -419,7 +442,10 @@ else
   ufw allow "$PANEL_PORT/tcp" >/dev/null
 fi
 ufw --force enable >/dev/null
-ok "Открыты: $SSH_PORT(ssh), 80, 443/tcp (подписка), $REALITY_PORT/tcp (REALITY), $XHTTP_PORT/tcp (XHTTP), $HY2_PORT/udp (Hysteria2), $NODE_PORT/tcp (нода), $PANEL_PORT/tcp (панель)"
+_ports="$SSH_PORT(ssh), 80, 443/tcp"
+[[ -n "$WEB_FROM" ]] && _ports="$SSH_PORT(ssh), 80+443tcp — только релей"
+[[ "$NO_HY2" == "1" ]] || _ports="$_ports, $HY2_PORT/udp (Hysteria2)"
+ok "Открыты: $_ports, $REALITY_PORT/tcp (REALITY), $XHTTP_PORT/tcp (XHTTP), $NODE_PORT/tcp (нода), $PANEL_PORT/tcp (панель)"
 
 # ─────────────────────────────────────────────────────────────────────────────
 bold "5/10. Подготовка к установке"
@@ -496,6 +522,8 @@ fi
 [[ -n "$SUB_SECRET" ]] || SUB_SECRET="sub"
 state_set SUB_SECRET "$SUB_SECRET"
 state_set SUB_DOMAIN "$SUB_DOMAIN"
+state_set WEB_FROM "$WEB_FROM"
+state_set NO_HY2 "$NO_HY2"
 SUB_PUBLIC_DOMAIN="${SUB_DOMAIN}/${SUB_SECRET}/api/sub"
 
 cat > "$DIR/panel/.env" <<ENV
@@ -873,6 +901,10 @@ if [[ -n "$CERT_FILE" ]]; then
   TLS_KEY="${TLS_CERT%.crt}.key"
 fi
 
+if [[ "$NO_HY2" == "1" && -n "$TLS_CERT" ]]; then
+  warn "Hysteria2 отключён (--no-hy2): QUIC с SNI домена — самый заметный протокол"
+  TLS_CERT=""
+fi
 if [[ -n "$TLS_CERT" ]]; then
   ok "Сертификат для Hysteria2 найден (путь в панели: $TLS_CERT)"
 else
@@ -1387,7 +1419,11 @@ echo "    VLESS + XHTTP      $SERVER_IP:$XHTTP_PORT/tcp     path $XHTTP_PATH"
 if [[ -n "$TLS_CERT" ]]; then
   echo "    Hysteria2          $SERVER_IP:$HY2_PORT/udp     TLS: $DOMAIN"
 else
+  if [[ "$NO_HY2" == "1" ]]; then
+  echo "    Hysteria2          отключён флагом --no-hy2 (запустить: уберите флаг)"
+  else
   echo "    Hysteria2          выключен (нет сертификата — перезапустите скрипт позже)"
+  fi
 fi
 echo
 if [[ "$LINKS_OK" == "1" ]]; then
