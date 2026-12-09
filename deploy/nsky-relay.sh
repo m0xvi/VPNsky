@@ -27,7 +27,7 @@
 
 set -Eeuo pipefail
 
-NSKY_RELAY_VERSION="2026-11-06.1"
+NSKY_RELAY_VERSION="2026-11-06.2"
 DIR="/opt/nsky-relay"
 NL_IP=""
 MODE="apply"
@@ -73,7 +73,7 @@ if [[ "$MODE" == "status" ]]; then
   echo "NSky Relay v$NSKY_RELAY_VERSION → $NL_IP"
   echo
   echo "── Проброс портов (nat/PREROUTING) ──"
-  iptables -t nat -L PREROUTING -nv --line-numbers 2>/dev/null | grep -E "dpt:(8443|2053)|dpt:443|DNAT" || echo "  (нет правил — релей не установлен)"
+  iptables -t nat -L PREROUTING -nv --line-numbers 2>/dev/null | grep -E "dpt:(80|443|2053|8443)|DNAT" || echo "  (нет правил — релей не установлен)"
   echo
   echo "── Обратный трафик (nat/POSTROUTING) ──"
   iptables -t nat -L POSTROUTING -nv --line-numbers 2>/dev/null | grep -E "$NL_IP|MASQ" | head -3 || echo "  (нет)"
@@ -97,8 +97,10 @@ if [[ "$MODE" == "remove" ]]; then
   delete_rule nat PREROUTING -p tcp --dport 8443 -j DNAT --to-destination "$NL_IP"
   delete_rule nat PREROUTING -p tcp --dport 2053 -j DNAT --to-destination "$NL_IP"
   delete_rule nat PREROUTING -p udp --dport 443 -j DNAT --to-destination "$NL_IP"
+  delete_rule nat PREROUTING -p tcp --dport 80 -j DNAT --to-destination "$NL_IP"
+  delete_rule nat PREROUTING -p tcp --dport 443 -j DNAT --to-destination "$NL_IP"
   delete_rule nat POSTROUTING -d "$NL_IP" -j MASQUERADE
-  delete_rule FORWARD -p tcp -d "$NL_IP" -m multiport --dports 8443,2053 -j ACCEPT
+  delete_rule FORWARD -p tcp -d "$NL_IP" -m multiport --dports 80,443,8443,2053 -j ACCEPT
   delete_rule FORWARD -p udp -d "$NL_IP" --dport 443 -j ACCEPT
   delete_rule FORWARD -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
   delete_rule FORWARD -p tcp -m tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
@@ -152,11 +154,15 @@ sysctl -w net.ipv4.ip_forward=1 >/dev/null
 ensure_rule nat PREROUTING -p tcp --dport 8443 -j DNAT --to-destination \$NL_IP
 ensure_rule nat PREROUTING -p tcp --dport 2053 -j DNAT --to-destination \$NL_IP
 ensure_rule nat PREROUTING -p udp --dport 443 -j DNAT --to-destination \$NL_IP
+# Веб подписки: домен подписки смотрит DNS на этот VPS, TLS terminates
+# на нидерландском Caddy. 80/tcp — чтобы Let's Encrypt продлевал сертификат.
+ensure_rule nat PREROUTING -p tcp --dport 80 -j DNAT --to-destination \$NL_IP
+ensure_rule nat PREROUTING -p tcp --dport 443 -j DNAT --to-destination \$NL_IP
 # Обратный трафик: ответы ноды должны возвращаться через этот VPS
 ensure_rule nat POSTROUTING -d \$NL_IP -j MASQUERADE
 # Форвард: уже установленные соединения + новые к портам туннелей
 ensure_rule FORWARD -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
-ensure_rule FORWARD -p tcp -d \$NL_IP -m multiport --dports 8443,2053 -j ACCEPT
+ensure_rule FORWARD -p tcp -d \$NL_IP -m multiport --dports 80,443,8443,2053 -j ACCEPT
 ensure_rule FORWARD -p udp -d \$NL_IP --dport 443 -j ACCEPT
 # Защита от экзотических MTU на пути клиент→релей→нода
 ensure_rule FORWARD -p tcp -m tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
@@ -172,7 +178,9 @@ if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: a
   ufw allow 8443/tcp >/dev/null
   ufw allow 2053/tcp >/dev/null
   ufw allow 443/udp >/dev/null
-  ok "ufw: открыты 8443/tcp, 2053/tcp, 443/udp (SSH не тронут)"
+  ufw allow 80/tcp >/dev/null
+  ufw allow 443/tcp >/dev/null
+  ok "ufw: открыты 8443/tcp, 2053/tcp, 443/udp, 80/tcp, 443/tcp (SSH не тронут)"
 fi
 
 # 4. Автозапуск правил после перезагрузки VPS.
@@ -206,6 +214,8 @@ else
 fi
 
 echo
+echo "  Веб подписки: если домен подписки смотрит DNS на этот VPS,"
+echo "    его 80/tcp и 443/tcp пробрасываются на $NL_IP автоматически."
 echo "  Каскад включён. Дальше на панельном сервере (Нидерланды):"
 echo "    bash nsky-install.sh <домен> <email> --cascade $(ip -4 addr show scope global 2>/dev/null | awk '/inet /{print $2; exit}' | cut -d/ -f1)"
 echo "  Это добавит в подписку серверы с пометкой (RU) — их выбирают"
