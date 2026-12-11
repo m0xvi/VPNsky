@@ -20,6 +20,9 @@
 #   bash nsky-install.sh <домен> <email> --panel-ip 1.2.3.4,5.6.7.0/24  # панель только с IP офиса
 #   bash nsky-install.sh <домен> <email> --cascade 5.6.7.8         # каскад через русский VPS
 #   bash nsky-install.sh <домен> <email> --cascade-remove          # выключить каскад
+#   bash nsky-install.sh <домен> <email> --sub-domain sub.example.com   # подписка на отдельном домене
+#   bash nsky-install.sh <домен> <email> --web-from 5.6.7.8       # веб только через релей
+#   bash nsky-install.sh <домен> <email> --no-hy2                 # без Hysteria2 (стелс)
 #   bash nsky-install.sh <домен> <email> --check    # только диагностика
 #
 # Пример:
@@ -38,6 +41,9 @@ PANEL_PORT_ARG=""
 PANEL_ALLOW_FROM_ARG=""
 CASCADE_ARG=""
 CASCADE_REMOVE="0"
+SUB_DOMAIN_ARG=""
+WEB_FROM_ARG=""
+NO_HY2_ARG="0"
 _args=("$@")
 for (( _i = 2; _i < ${#_args[@]}; _i++ )); do
   case "${_args[_i]}" in
@@ -47,6 +53,9 @@ for (( _i = 2; _i < ${#_args[@]}; _i++ )); do
     --panel-ip)   PANEL_ALLOW_FROM_ARG="${_args[_i+1]}"; (( _i++ )) ;;
     --cascade)    CASCADE_ARG="${_args[_i+1]}"; (( _i++ )) ;;
     --cascade-remove) CASCADE_REMOVE="1" ;;
+    --sub-domain) SUB_DOMAIN_ARG="${_args[_i+1]}"; (( _i++ )) ;;
+    --web-from)   WEB_FROM_ARG="${_args[_i+1]}"; (( _i++ )) ;;
+    --no-hy2)     NO_HY2_ARG="1" ;;
   esac
 done
 
@@ -55,7 +64,7 @@ STATE="$DIR/install-state.env"
 LOG="$DIR/install.log"
 PROJECT="nsky"
 PROJECT_NODE="nsky-node"
-NSKY_VERSION="2026-11-06.6"
+NSKY_VERSION="2026-11-06.8"
 
 # Порты. 443/tcp — публичная подписка для клиентов. Панель управления
 # живёт на отдельном порту, доступном только с IP офиса:
@@ -127,6 +136,16 @@ state_set() {
 [[ -n "$PANEL_ALLOW_FROM" ]] || PANEL_ALLOW_FROM=""
 # Секретный сегмент в URL подписки: прячет известный сканерам путь /api/sub.
 SUB_SECRET="$(state_get SUB_SECRET)"
+# Домен подписки. Может отличаться от панельного: например, когда домен
+# подписки смотрит DNS на русский релей (DNAT 80/443tcp), а панельный —
+# на этот сервер. По умолчанию совпадает с панельным.
+SUB_DOMAIN="${SUB_DOMAIN_ARG:-$(state_get SUB_DOMAIN)}"
+[[ -n "$SUB_DOMAIN" ]] || SUB_DOMAIN="$DOMAIN"
+# Веб (80/443tcp) можно открыть только для релея: подписка живёт за ним,
+# прямой доступ сканерам не нужен. Пусто = веб открыт всем (как раньше).
+WEB_FROM="${WEB_FROM_ARG:-$(state_get WEB_FROM)}"
+# Отключить Hysteria2: QUIC с настоящим SNI домена — самый заметный протокол.
+NO_HY2="${NO_HY2_ARG:-$(state_get NO_HY2)}"
 # Каскад: IP русского релея (--cascade). Пусто = каскада нет.
 CASCADE_IP="${CASCADE_ARG:-}"
 [[ -n "$CASCADE_IP" || "$CASCADE_REMOVE" == "1" ]] || CASCADE_IP="$(state_get CASCADE_IP)"
@@ -208,11 +227,11 @@ if [[ "$MODE" == "check" ]]; then
     SUB_PREFIX="$SUB_SECRET/"
   fi
   SUB_CODE="$(curl -sS --max-time 10 -o /dev/null -w '%{http_code}' \
-    "https://$DOMAIN/$SUB_PREFIX/api/sub/probe" 2>/dev/null || echo 000)"
+    "https://$SUB_DOMAIN/$SUB_PREFIX/api/sub/probe" 2>/dev/null || echo 000)"
   if [[ "$SUB_CODE" != "000" ]]; then
-    chk "Подписка на 443" "✓ отвечает (HTTP $SUB_CODE)"
+    chk "Подписка ($SUB_DOMAIN)" "✓ отвечает (HTTP $SUB_CODE)"
   else
-    chk "Подписка на 443" "✗ не отвечает"
+    chk "Подписка ($SUB_DOMAIN)" "✗ не отвечает"
   fi
   HID_CODE="$(curl -sS --max-time 10 -o /dev/null -w '%{http_code}' \
     "https://$DOMAIN/api/sub/probe" 2>/dev/null || echo 000)"
@@ -276,7 +295,7 @@ if [[ "$MODE" == "check" ]]; then
           chk "Релей RU→NL (8443)" "✗ не проходит — проверь nsky-relay на русском VPS"
         fi
       fi
-      printf '\n  Ссылка подписки:\n    https://%s/%sapi/sub/%s\n' "$DOMAIN" "${SUB_SECRET:+$SUB_SECRET/}" "$TEST_SUB"
+      printf '\n  Ссылка подписки:\n    https://%s/%sapi/sub/%s\n' "$SUB_DOMAIN" "${SUB_SECRET:+$SUB_SECRET/}" "$TEST_SUB"
     else
       chk "Тестовая подписка" "не создана (запустите установку)"
     fi
@@ -384,9 +403,21 @@ bold "4/10. Firewall"
 ufw --force reset >/dev/null 2>&1 || true
 ufw default deny incoming >/dev/null
 ufw default allow outgoing >/dev/null
-for p in "$SSH_PORT/tcp" "80/tcp" "443/tcp" "$REALITY_PORT/tcp" "$XHTTP_PORT/tcp" "$HY2_PORT/udp" "$NODE_PORT/tcp"; do
+HY2_UFW=("$HY2_PORT/udp")
+[[ "$NO_HY2" == "1" ]] && HY2_UFW=()
+for p in "$SSH_PORT/tcp" "80/tcp" "443/tcp" "$REALITY_PORT/tcp" "$XHTTP_PORT/tcp" "${HY2_UFW[@]}" "$NODE_PORT/tcp"; do
   ufw allow "$p" >/dev/null
 done
+# Веб только через релей: публичные 80/443tcp закрываем (в т.ч. v6),
+# разрешаем релею — ACME-продления и подписка идут через его DNAT
+# (MASQUERADE на релее подменяет источник, поэтому правило по IP работает).
+if [[ -n "$WEB_FROM" ]]; then
+  ufw delete allow 80/tcp >/dev/null 2>&1 || true
+  ufw delete allow 443/tcp >/dev/null 2>&1 || true
+  ufw allow from "$WEB_FROM" to any port 80 proto tcp >/dev/null
+  ufw allow from "$WEB_FROM" to any port 443 proto tcp >/dev/null
+  ok "Веб (80/443tcp) открыт только релею $WEB_FROM — сканеры их не видят"
+fi
 # Панель — отдельный порт, доступный только с IP офиса.
 # ВАЖНО: никакого общего "ufw deny <порт>". ufw применяет правила сверху
 # вниз, первое совпадение выигрывает — deny, добавленный раньше, закрыл бы
@@ -411,7 +442,10 @@ else
   ufw allow "$PANEL_PORT/tcp" >/dev/null
 fi
 ufw --force enable >/dev/null
-ok "Открыты: $SSH_PORT(ssh), 80, 443/tcp (подписка), $REALITY_PORT/tcp (REALITY), $XHTTP_PORT/tcp (XHTTP), $HY2_PORT/udp (Hysteria2), $NODE_PORT/tcp (нода), $PANEL_PORT/tcp (панель)"
+_ports="$SSH_PORT(ssh), 80, 443/tcp"
+[[ -n "$WEB_FROM" ]] && _ports="$SSH_PORT(ssh), 80+443tcp — только релей"
+[[ "$NO_HY2" == "1" ]] || _ports="$_ports, $HY2_PORT/udp (Hysteria2)"
+ok "Открыты: $_ports, $REALITY_PORT/tcp (REALITY), $XHTTP_PORT/tcp (XHTTP), $NODE_PORT/tcp (нода), $PANEL_PORT/tcp (панель)"
 
 # ─────────────────────────────────────────────────────────────────────────────
 bold "5/10. Подготовка к установке"
@@ -487,7 +521,10 @@ if [[ -z "$SUB_SECRET" ]]; then
 fi
 [[ -n "$SUB_SECRET" ]] || SUB_SECRET="sub"
 state_set SUB_SECRET "$SUB_SECRET"
-SUB_PUBLIC_DOMAIN="${DOMAIN}/${SUB_SECRET}/api/sub"
+state_set SUB_DOMAIN "$SUB_DOMAIN"
+state_set WEB_FROM "$WEB_FROM"
+state_set NO_HY2 "$NO_HY2"
+SUB_PUBLIC_DOMAIN="${SUB_DOMAIN}/${SUB_SECRET}/api/sub"
 
 cat > "$DIR/panel/.env" <<ENV
 APP_PORT=3000
@@ -633,6 +670,15 @@ $DOMAIN:$PANEL_PORT {
     encode gzip zstd
 }
 
+CADDY
+
+# Подписка может жить на отдельном домене (когда её домен смотрит DNS
+# на русский релей, а панельный — на этот сервер). Тогда у панельного
+# домена на 443 остаётся только 404 — но до Caddy снаружи никто не дойдёт,
+# если ufw не пускает (см. --panel-ip) либо подписка идёт через релей.
+if [[ "$SUB_DOMAIN" == "$DOMAIN" ]]; then
+cat >> /etc/caddy/Caddyfile <<CADDY_SUB
+
 # Публичная подписка — на 443, но спрятана под секретный сегмент URL.
 # Путь /api/sub известен сканерам как отпечаток Remnawave, поэтому наружу
 # он отдаёт 404 самим Caddy (панель не участвует, отпечатков нет).
@@ -650,7 +696,30 @@ $DOMAIN {
     }
     respond "Not Found" 404
 }
-CADDY
+CADDY_SUB
+else
+cat >> /etc/caddy/Caddyfile <<CADDY_SPLIT
+
+# Панельный домен: подписки здесь больше нет, только 404.
+$DOMAIN {
+    respond "Not Found" 404
+}
+
+# Домен подписки — отдельный (DNS смотрит на русский релей).
+$SUB_DOMAIN {
+    handle /$SUB_SECRET/api/sub* {
+        uri strip_prefix /$SUB_SECRET
+        reverse_proxy 127.0.0.1:3000 {
+            header_up X-Real-IP {remote_host}
+        }
+    }
+    header {
+        -Server
+    }
+    respond "Not Found" 404
+}
+CADDY_SPLIT
+fi
 # Проверяем конфиг до перезапуска: ошибка в Caddyfile уронила бы HTTPS.
 if ! caddy validate --config /etc/caddy/Caddyfile >/dev/null 2>&1; then
   warn "Caddyfile не прошёл проверку:"
@@ -675,7 +744,7 @@ fi
 printf "    жду сертификат от Let's Encrypt"
 CERT_FILE=""
 for _ in $(seq 1 30); do
-  CERT_FILE="$(ls -1 /var/lib/caddy/.local/share/caddy/certificates/*/"$DOMAIN"/"$DOMAIN".crt 2>/dev/null | head -1 || true)"
+  CERT_FILE="$(ls -1 /var/lib/caddy/.local/share/caddy/certificates/*/"$SUB_DOMAIN"/"$SUB_DOMAIN".crt 2>/dev/null | head -1 || true)"
   if [[ -n "$CERT_FILE" ]]; then break; fi
   printf '.'; sleep 4
 done
@@ -828,10 +897,14 @@ TLS_CERT=""
 TLS_KEY=""
 # Путь внутри контейнера панели (каталог caddy смонтирован в /caddy-data).
 if [[ -n "$CERT_FILE" ]]; then
-  TLS_CERT="/caddy-data/certificates/$(basename "$(dirname "$(dirname "$CERT_FILE")")")/$DOMAIN/$DOMAIN.crt"
+  TLS_CERT="/caddy-data/certificates/$(basename "$(dirname "$(dirname "$CERT_FILE")")")/$SUB_DOMAIN/$SUB_DOMAIN.crt"
   TLS_KEY="${TLS_CERT%.crt}.key"
 fi
 
+if [[ "$NO_HY2" == "1" && -n "$TLS_CERT" ]]; then
+  warn "Hysteria2 отключён (--no-hy2): QUIC с SNI домена — самый заметный протокол"
+  TLS_CERT=""
+fi
 if [[ -n "$TLS_CERT" ]]; then
   ok "Сертификат для Hysteria2 найден (путь в панели: $TLS_CERT)"
 else
@@ -1066,7 +1139,7 @@ ensure_host() {
 ensure_host "NSky REALITY"   "$INB_REALITY" "$REALITY_PORT" "$REALITY_SNI" ""
 ensure_host "NSky XHTTP"     "$INB_XHTTP"   "$XHTTP_PORT"   "$REALITY_SNI" ""
 if [[ -n "$TLS_CERT" && -n "$INB_HY2" ]]; then
-  ensure_host "NSky Hysteria2" "$INB_HY2" "$HY2_PORT" "$DOMAIN" ""
+  ensure_host "NSky Hysteria2" "$INB_HY2" "$HY2_PORT" "$SUB_DOMAIN" ""
 fi
 if [[ "$HOSTS_FAILED" == "1" ]]; then
   warn "Часть хостов не создалась — подписка будет неполной."
@@ -1094,7 +1167,7 @@ elif [[ -n "$CASCADE_IP" ]]; then
   ensure_host "NSky REALITY (RU)"   "$INB_REALITY" "$REALITY_PORT" "$REALITY_SNI" "" "$CASCADE_IP"
   ensure_host "NSky XHTTP (RU)"     "$INB_XHTTP"   "$XHTTP_PORT"   "$REALITY_SNI" "" "$CASCADE_IP"
   if [[ -n "$TLS_CERT" && -n "$INB_HY2" ]]; then
-    ensure_host "NSky Hysteria2 (RU)" "$INB_HY2"   "$HY2_PORT"     "$DOMAIN"      "" "$CASCADE_IP"
+    ensure_host "NSky Hysteria2 (RU)" "$INB_HY2"   "$HY2_PORT"     "$SUB_DOMAIN"  "" "$CASCADE_IP"
   fi
   if [[ "$HOSTS_FAILED" == "1" ]]; then
     warn "Часть каскадных хостов не создалась. Подробности в $LOG"
@@ -1278,7 +1351,7 @@ SUB_URL=""
 LINKS_OK=0
 if [[ -n "$TEST_SUB" ]]; then
   state_set TEST_SHORT_UUID "$TEST_SUB"
-  SUB_URL="https://$DOMAIN/$SUB_SECRET/api/sub/$TEST_SUB"
+  SUB_URL="https://$SUB_DOMAIN/$SUB_SECRET/api/sub/$TEST_SUB"
   state_set SUB_URL "$SUB_URL"
 
   # Панель требует заголовков прокси, иначе 403.
@@ -1325,6 +1398,9 @@ echo "║  Установка завершена                                
 echo "╚══════════════════════════════════════════════════════════════════╝"
 echo
 echo "  Панель:    https://$DOMAIN:$PANEL_PORT    (только с IP офиса: ${PANEL_ALLOW_FROM:-не ограничено})"
+if [[ "$SUB_DOMAIN" != "$DOMAIN" ]]; then
+  echo "  Подписка:  домен $SUB_DOMAIN (DNS → релей), панельный — $DOMAIN"
+fi
 echo "  Логин:     $ADMIN_USER"
 echo "  Пароль:    $ADMIN_PASS"
 if [[ "$HTTPS_OK" == "1" ]]; then
@@ -1343,7 +1419,11 @@ echo "    VLESS + XHTTP      $SERVER_IP:$XHTTP_PORT/tcp     path $XHTTP_PATH"
 if [[ -n "$TLS_CERT" ]]; then
   echo "    Hysteria2          $SERVER_IP:$HY2_PORT/udp     TLS: $DOMAIN"
 else
+  if [[ "$NO_HY2" == "1" ]]; then
+  echo "    Hysteria2          отключён флагом --no-hy2 (запустить: уберите флаг)"
+  else
   echo "    Hysteria2          выключен (нет сертификата — перезапустите скрипт позже)"
+  fi
 fi
 echo
 if [[ "$LINKS_OK" == "1" ]]; then
